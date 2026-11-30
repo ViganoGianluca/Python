@@ -21,3 +21,9 @@ Su macOS concedi a Terminale l'accesso alla Localizzazione (serve per vedere i n
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## Cadute durante le call (Teams, Zoom…)
+```bash
+python3 wifi_optimizer.py --monitor 30 --csv registro.csv
+```
+Per 30 minuti interroga ogni secondo il router e Internet, poi indica se le cadute sono del **Wi-Fi/router** (il router stesso non risponde) o della **linea del provider** (router OK, Internet no), con orari e durate da allegare a una segnalazione di guasto.

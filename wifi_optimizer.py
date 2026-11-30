@@ -462,13 +462,169 @@ def print_report(r: Report) -> None:
     print()
 
 
+# --------------------------------------------------------------------------- #
+# Monitoraggio continuo (diagnosi cadute durante le call)
+# --------------------------------------------------------------------------- #
+@dataclass
+class Sample:
+    t: float                 # secondi dall'inizio
+    gw_ms: float | None      # None = nessuna risposta dal router
+    net_ms: float | None     # None = nessuna risposta da Internet
+
+
+@dataclass
+class Event:
+    start: float
+    end: float
+    kind: str                # "wifi", "linea", "latenza_wifi", "bufferbloat"
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start + 1
+
+
+EVENT_LABELS = {
+    "wifi": "Interruzione Wi-Fi/router (il router stesso non risponde)",
+    "linea": "Interruzione della linea Internet (router OK, Internet no)",
+    "latenza_wifi": "Picco di latenza sul Wi-Fi (interferenze/segnale)",
+    "bufferbloat": "Picco di latenza verso Internet con router OK (linea satura/bufferbloat)",
+}
+
+
+def ping_once(host: str, system: str | None = None) -> float | None:
+    system = system or platform.system()
+    if system == "Windows":
+        cmd = ["ping", "-n", "1", "-w", "1000", host]
+    elif system == "Darwin":
+        cmd = ["ping", "-c", "1", "-W", "1000", host]
+    else:
+        cmd = ["ping", "-c", "1", "-W", "1", host]
+    times = _PING_TIME.findall(_run(cmd, timeout=3))
+    return float(times[0].replace(",", ".")) if times else None
+
+
+def classify(s: Sample, gw_spike: float = 50, net_spike: float = 200) -> str | None:
+    if s.gw_ms is None:
+        return "wifi"
+    if s.net_ms is None:
+        return "linea"
+    if s.gw_ms > gw_spike:
+        return "latenza_wifi"
+    if s.net_ms > net_spike:
+        return "bufferbloat"
+    return None
+
+
+def find_events(samples: list[Sample], min_len: int = 2) -> list[Event]:
+    """Raggruppa campioni anomali consecutivi dello stesso tipo (>= min_len secondi)."""
+    events: list[Event] = []
+    run: list[Sample] = []
+    kind = None
+    for s in samples + [Sample(float("inf"), 0.0, 0.0)]:
+        k = classify(s)
+        if k != kind:
+            if kind and len(run) >= min_len:
+                events.append(Event(run[0].t, run[-1].t, kind))
+            run, kind = [], k
+        if k:
+            run.append(s)
+    return events
+
+
+def diagnose(samples: list[Sample], events: list[Event]) -> list[str]:
+    if not samples:
+        return ["Nessun dato raccolto."]
+    tips = []
+    by = {k: [e for e in events if e.kind == k] for k in EVENT_LABELS}
+    if by["wifi"]:
+        tips.append(
+            f"{len(by['wifi'])} cadute del Wi-Fi/router: il problema è in casa, non del provider. "
+            "Soluzioni in ordine: (1) sul router imposta un canale 5 GHz FISSO non DFS (36, 40, 44 o 48) "
+            "e un canale 2,4 GHz fisso (1, 6 o 11): i canali DFS e il canale 'automatico' fanno cambiare "
+            "canale al router scollegando TUTTI i dispositivi per 30-60 s; (2) disattiva 'Smart Connect'/"
+            "band steering e separa le reti 2,4 e 5 GHz; (3) aggiorna il firmware; (4) se le cadute "
+            "continuano con il PC via cavo Ethernet, il router è difettoso o surriscaldato: fallo sostituire.")
+    if by["linea"]:
+        tips.append(
+            f"{len(by['linea'])} cadute della linea Internet con il router raggiungibile: il problema è della "
+            "linea/provider. Nel registro eventi del router cerca 'PPP', 'DSL resync', 'WAN down' agli stessi "
+            "orari e apri un guasto al provider allegando questo report (orari e durate).")
+    if by["bufferbloat"]:
+        tips.append(
+            f"{len(by['bufferbloat'])} picchi di latenza verso Internet: la linea si satura (backup cloud, "
+            "OneDrive, aggiornamenti, streaming). Attiva SQM/QoS sul router dando priorità a Teams "
+            "(UDP 3478-3481) o limita la banda di sincronizzazione di OneDrive/Dropbox durante le call.")
+    if by["latenza_wifi"]:
+        tips.append(
+            f"{len(by['latenza_wifi'])} picchi di latenza sul Wi-Fi: interferenze. Canale fisso meno affollato, "
+            "larghezza 20 MHz su 2,4 GHz, router lontano da microonde/baby monitor, oppure cavo Ethernet.")
+    if not events:
+        tips.append("Nessuna anomalia nel periodo registrato: ripeti il monitoraggio durante una call che cade.")
+    return tips
+
+
+def monitor(minutes: float, host: str, csv_path: str | None) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    gw = default_gateway()
+    if not gw:
+        print("Impossibile trovare l'indirizzo del router.", file=sys.stderr)
+        return 1
+    print(f"Monitoraggio per {minutes:g} minuti: router {gw}, Internet {host}. "
+          "Fai partire la call di Teams ora. Ctrl+C per terminare prima.\n")
+    samples: list[Sample] = []
+    log = open(csv_path, "w", encoding="utf-8") if csv_path else None
+    if log:
+        log.write("ora,router_ms,internet_ms\n")
+    t0 = time.time()
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            while time.time() - t0 < minutes * 60:
+                tick = time.time()
+                f_gw, f_net = pool.submit(ping_once, gw), pool.submit(ping_once, host)
+                s = Sample(round(tick - t0), f_gw.result(), f_net.result())
+                samples.append(s)
+                stamp = time.strftime("%H:%M:%S", time.localtime(tick))
+                if log:
+                    log.write(f"{stamp},{s.gw_ms if s.gw_ms is not None else ''},"
+                              f"{s.net_ms if s.net_ms is not None else ''}\n")
+                    log.flush()
+                if (k := classify(s)):
+                    print(f"{stamp}  ! {EVENT_LABELS[k]}  (router {s.gw_ms} ms, Internet {s.net_ms} ms)")
+                time.sleep(max(0.0, 1 - (time.time() - tick)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if log:
+            log.close()
+
+    events = find_events(samples)
+    print(f"\nCampioni: {len(samples)}  |  eventi rilevati: {len(events)}")
+    for e in events:
+        start = time.strftime("%H:%M:%S", time.localtime(t0 + e.start))
+        print(f"  {start}  {e.duration:4.0f}s  {EVENT_LABELS[e.kind]}")
+    print("\nDIAGNOSI:")
+    for i, t in enumerate(diagnose(samples, events), 1):
+        print(f"  {i}. {t}")
+    if csv_path:
+        print(f"\nRegistro completo salvato in {csv_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Analizza e ottimizza la rete Wi-Fi.")
+    ap.add_argument("--monitor", type=float, metavar="MINUTI",
+                    help="registra la connessione per N minuti (es. durante una call Teams) e individua la causa delle cadute")
+    ap.add_argument("--csv", metavar="FILE", help="con --monitor, salva il registro secondo per secondo in CSV")
     ap.add_argument("--no-ping", action="store_true", help="salta i test di latenza")
     ap.add_argument("--count", type=int, default=20, help="numero di ping per host (default 20)")
     ap.add_argument("--host", default="1.1.1.1", help="host Internet da testare (default 1.1.1.1)")
     ap.add_argument("--json", action="store_true", help="stampa il report in JSON")
     args = ap.parse_args(argv)
+
+    if args.monitor:
+        return monitor(args.monitor, args.host, args.csv)
 
     try:
         networks = scan()

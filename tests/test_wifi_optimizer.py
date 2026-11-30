@@ -118,5 +118,24 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("Jitter", text)
 
 
+class MonitorTests(unittest.TestCase):
+    def test_events_and_diagnosis(self):
+        S = w.Sample
+        samples = [S(0, 2, 20), S(1, None, None), S(2, None, None), S(3, 2, 20),
+                   S(4, 2, None), S(5, 2, None), S(6, 2, None), S(7, 2, 20),
+                   S(8, 2, 400), S(9, 2, 20)]  # picco singolo: ignorato
+        ev = w.find_events(samples)
+        self.assertEqual([(e.kind, e.start, e.duration) for e in ev],
+                         [("wifi", 1, 2), ("linea", 4, 3)])
+        text = " ".join(w.diagnose(samples, ev))
+        self.assertIn("non DFS", text)
+        self.assertIn("provider", text)
+
+    def test_no_events(self):
+        samples = [w.Sample(i, 2, 20) for i in range(5)]
+        self.assertEqual(w.find_events(samples), [])
+        self.assertIn("Nessuna anomalia", w.diagnose(samples, [])[0])
+
+
 if __name__ == "__main__":
     unittest.main()
